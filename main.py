@@ -1,24 +1,17 @@
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Depends
+from sqlalchemy.orm import Session
 import os
 import uuid
-import asyncio
 
-from crewai import Crew, Process
-from agents import financial_analyst
-from task import analyze_financial_document as analyze_task
+from database import init_db, get_db, AnalysisResult
+from tasks import analyze_document_task
 
 app = FastAPI(title="Financial Document Analyzer")
 
-def run_crew(query: str, file_path: str="data/sample.pdf"):
-    """To run the whole crew"""
-    financial_crew = Crew(
-        agents=[financial_analyst],
-        tasks=[analyze_task],
-        process=Process.sequential,
-    )
-    
-    result = financial_crew.kickoff({'query': query, 'file_path': file_path})
-    return result
+# Initialize database on startup
+@app.on_event("startup")
+def startup_event():
+    init_db()
 
 @app.get("/")
 async def root():
@@ -28,10 +21,16 @@ async def root():
 @app.post("/analyze")
 async def analyze_document(
     file: UploadFile = File(...),
-    query: str = Form(default="Analyze this financial document for investment insights")
+    query: str = Form(default="Analyze this financial document for investment insights"),
+    db: Session = Depends(get_db)
 ):
-    """Analyze financial document and provide comprehensive investment recommendations"""
+    """
+    Submit a financial document for analysis (async processing)
+    Returns a task_id to check status later
+    """
     
+    # Generate unique task ID
+    task_id = str(uuid.uuid4())
     file_id = str(uuid.uuid4())
     file_path = f"data/financial_document_{file_id}.pdf"
     
@@ -47,27 +46,110 @@ async def analyze_document(
         # Validate query
         if query == "" or query is None:
             query = "Analyze this financial document for investment insights"
-            
-        # Process the financial document with all analysts
-        response = run_crew(query=query.strip(), file_path=file_path)
+        
+        # Create database record
+        analysis = AnalysisResult(
+            task_id=task_id,
+            filename=file.filename,
+            query=query.strip(),
+            status="pending"
+        )
+        db.add(analysis)
+        db.commit()
+        
+        # Submit task to Celery
+        analyze_document_task.apply_async(
+            args=[task_id, file_path, query.strip(), file.filename],
+            task_id=task_id
+        )
         
         return {
-            "status": "success",
-            "query": query,
-            "analysis": str(response),
-            "file_processed": file.filename
+            "status": "submitted",
+            "task_id": task_id,
+            "message": "Analysis task submitted. Use /status/{task_id} to check progress."
         }
         
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error processing financial document: {str(e)}")
-    
-    finally:
-        # Clean up uploaded file
+        # Clean up file if task submission fails
         if os.path.exists(file_path):
             try:
                 os.remove(file_path)
             except:
-                pass  # Ignore cleanup errors
+                pass
+        raise HTTPException(status_code=500, detail=f"Error submitting analysis task: {str(e)}")
+
+@app.get("/status/{task_id}")
+async def get_task_status(task_id: str, db: Session = Depends(get_db)):
+    """
+    Check the status of an analysis task
+    """
+    analysis = db.query(AnalysisResult).filter(AnalysisResult.task_id == task_id).first()
+    
+    if not analysis:
+        raise HTTPException(status_code=404, detail="Task not found")
+    
+    response = {
+        "task_id": analysis.task_id,
+        "filename": analysis.filename,
+        "query": analysis.query,
+        "status": analysis.status,
+        "created_at": analysis.created_at.isoformat(),
+    }
+    
+    if analysis.status == "completed":
+        response["result"] = analysis.result
+        response["completed_at"] = analysis.completed_at.isoformat() if analysis.completed_at else None
+    elif analysis.status == "failed":
+        response["error"] = analysis.error_message
+        response["completed_at"] = analysis.completed_at.isoformat() if analysis.completed_at else None
+    
+    return response
+
+@app.get("/results")
+async def list_results(
+    limit: int = 10,
+    offset: int = 0,
+    db: Session = Depends(get_db)
+):
+    """
+    List all analysis results (paginated)
+    """
+    total = db.query(AnalysisResult).count()
+    results = db.query(AnalysisResult).order_by(
+        AnalysisResult.created_at.desc()
+    ).offset(offset).limit(limit).all()
+    
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "results": [
+            {
+                "task_id": r.task_id,
+                "filename": r.filename,
+                "query": r.query,
+                "status": r.status,
+                "created_at": r.created_at.isoformat(),
+                "completed_at": r.completed_at.isoformat() if r.completed_at else None
+            }
+            for r in results
+        ]
+    }
+
+@app.delete("/results/{task_id}")
+async def delete_result(task_id: str, db: Session = Depends(get_db)):
+    """
+    Delete an analysis result
+    """
+    analysis = db.query(AnalysisResult).filter(AnalysisResult.task_id == task_id).first()
+    
+    if not analysis:
+        raise HTTPException(status_code=404, detail="Task not found")
+    
+    db.delete(analysis)
+    db.commit()
+    
+    return {"message": "Result deleted successfully"}
 
 if __name__ == "__main__":
     import uvicorn

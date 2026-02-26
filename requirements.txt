@@ -46,3 +46,10 @@ pydantic==1.10.13
 pydantic_core==2.8.0
 uvicorn==0.29.0
 python-multipart==0.0.9
+
+# Queue Worker & Database
+celery==5.3.6
+redis==5.0.3
+sqlalchemy==2.0.29
+alembic==1.13.1
+python-dotenv==1.0.1
